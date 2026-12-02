@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <PackageId>Rbt.WebRtc</PackageId>
+    <Description>WebRTC transport toolkit in F#: ICE-lite, STUN, TURN client, DTLS-SRTP, SCTP data channels, RTP/RTCP, SDP, TWCC/GCC congestion control and a single-peer connection.</Description>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);FS3370</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Log.fs" />
+    <Compile Include="Types.fs" />
+    <Compile Include="Rtp/RtpPacket.fs" />
+    <Compile Include="Rtp/TransportCc.fs" />
+    <Compile Include="Rtp/RtcpPacket.fs" />
+    <Compile Include="Rtp/RtpParser.fs" />
+    <Compile Include="Rtp/Vp8Depacketizer.fs" />
+    <Compile Include="Rtp/H264Depacketizer.fs" />
+    <Compile Include="Rtp/RtcpParser.fs" />
+    <Compile Include="Stun/StunMessage.fs" />
+    <Compile Include="Stun/StunBinding.fs" />
+    <Compile Include="Ice/IceAgent.fs" />
+    <Compile Include="Turn/TurnMessage.fs" />
+    <Compile Include="Turn/TurnClient.fs" />
+    <Compile Include="Dtls/DtlsContext.fs" />
+    <Compile Include="Dtls/DtlsHandshake.fs" />
+    <Compile Include="Dtls/DtlsClient.fs" />
+    <Compile Include="Srtp/SrtpContext.fs" />
+    <Compile Include="Srtp/SrtpPacket.fs" />
+    <Compile Include="Sctp/SctpAssociation.fs" />
+    <Compile Include="Sdp/SdpCodec.fs" />
+    <Compile Include="Congestion/GccEstimator.fs" />
+    <Compile Include="Transport/UdpTransport.fs" />
+    <Compile Include="Transport/TransportMux.fs" />
+    <Compile Include="Peer/WebRtcPeer.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.4.0" />
+  </ItemGroup>
+</Project>
