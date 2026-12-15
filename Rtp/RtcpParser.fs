@@ -34,6 +34,14 @@ module RtcpParser =
         compound.Packets
         |> List.choose (function Pli p -> Some p | _ -> None)
 
+    let getFirs (compound: RtcpCompoundPacket) =
+        compound.Packets
+        |> List.choose (function Fir f -> Some f | _ -> None)
+
+    let getTwccs (compound: RtcpCompoundPacket) =
+        compound.Packets
+        |> List.choose (function Twcc t -> Some t | _ -> None)
+
     let getRembs (compound: RtcpCompoundPacket) =
         compound.Packets
         |> List.choose (function Remb r -> Some r | _ -> None)
@@ -52,6 +60,15 @@ type RtcpBuilder() =
 
     member _.AddPli(senderSsrc: Ssrc, mediaSsrc: Ssrc) =
         packets <- Pli { SenderSsrc = senderSsrc; MediaSsrc = mediaSsrc } :: packets
+
+    member _.AddFir(senderSsrc: Ssrc, mediaSsrc: Ssrc, seqNr: byte) =
+        packets <- Fir { SenderSsrc = senderSsrc; Items = [ { Ssrc = mediaSsrc; SeqNr = seqNr } ] } :: packets
+
+    member _.AddReceiverReport(rr: ReceiverReportPacket) =
+        packets <- RR rr :: packets
+
+    member _.AddSenderReport(sr: SenderReportPacket) =
+        packets <- SR sr :: packets
 
     member _.AddNack(senderSsrc: Ssrc, mediaSsrc: Ssrc, seqNums: uint16 list) =
         let sorted = seqNums |> List.sort |> List.distinct
@@ -81,10 +98,18 @@ type RtcpBuilder() =
         let mutable offset = 0
         for packet in List.rev packets do
             match packet with
+            | SR sr ->
+                offset <- offset + RtcpPacket.serializeSenderReport sr (buffer.Slice(offset))
+            | RR rr ->
+                offset <- offset + RtcpPacket.serializeReceiverReport rr (buffer.Slice(offset))
             | Pli pli ->
                 offset <- offset + RtcpPacket.serializePli pli (buffer.Slice(offset))
+            | Fir fir ->
+                offset <- offset + RtcpPacket.serializeFir fir (buffer.Slice(offset))
             | Nack nack ->
                 offset <- offset + RtcpPacket.serializeNack nack (buffer.Slice(offset))
+            | Remb remb ->
+                offset <- offset + RtcpPacket.serializeRemb remb (buffer.Slice(offset))
             | _ -> ()
         offset
 

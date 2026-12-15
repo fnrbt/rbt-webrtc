@@ -237,3 +237,41 @@ module RtpPacket =
         span.[11] <- byte ssrcVal
 
         packet.RawData.Length
+
+    /// Construct a serialized RtpPacket from header fields and payload bytes.
+    let create
+        (pt: PayloadType)
+        (ssrc: Ssrc)
+        (seq: uint16)
+        (timestamp: uint32)
+        (marker: bool)
+        (twccExtId: int option)
+        (payload: byte array)
+        : RtpPacket =
+        let extData =
+            twccExtId
+            |> Option.map (fun id -> [| byte ((id <<< 4) ||| 0x01); 0uy; 0uy; 0uy |])
+        let header : RtpHeader = {
+            Version = 2uy
+            Padding = false
+            Extension = Option.isSome extData
+            CsrcCount = 0uy
+            Marker = marker
+            PayloadType = pt
+            SequenceNumber = seq
+            Timestamp = timestamp
+            Ssrc = ssrc
+            Csrcs = [||]
+            ExtensionProfile = if Option.isSome extData then Some 0xBEDEus else None
+            ExtensionData = extData
+        }
+        let hdrBuf = Array.zeroCreate<byte> 64
+        let hdrLen = RtpHeader.serialize header (hdrBuf.AsSpan())
+        let raw = Array.zeroCreate<byte> (hdrLen + payload.Length)
+        Array.blit hdrBuf 0 raw 0 hdrLen
+        Array.blit payload 0 raw hdrLen payload.Length
+        {
+            Header = header
+            Payload = ReadOnlyMemory(raw, hdrLen, payload.Length)
+            RawData = ReadOnlyMemory(raw)
+        }
