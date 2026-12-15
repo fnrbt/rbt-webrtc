@@ -114,3 +114,111 @@ module Twcc =
         let chunkBytes = [| byte (chunk >>> 8); byte chunk |]
         let deltaBytes = deltas |> List.map byte |> List.toArray
         Array.concat [ header; chunkBytes; deltaBytes ]
+
+    /// Serialize the TWCC FCI payload (after the 4-byte RTCP header) per
+    /// draft-holmer-rmcat-transport-wide-cc-extensions-01.
+    let serializeFci (senderSsrc: Ssrc) (mediaSsrc: Ssrc) (fb: TwccFeedback) (buffer: Span<byte>) : int =
+        let arrivalMap = System.Collections.Generic.Dictionary<uint16, int64>()
+        for (seq, ticks) in fb.Arrivals do
+            arrivalMap.[seq] <- ticks
+
+        let statusCount = max 0 fb.StatusCount
+        let statuses = ResizeArray<int>(statusCount)
+        let deltaBytes = ResizeArray<byte>(statusCount)
+        let mutable prevTicks = fb.ReferenceTicks
+
+        for i in 0 .. statusCount - 1 do
+            let seq = fb.BaseSeq + uint16 i
+            match arrivalMap.TryGetValue(seq) with
+            | true, ticks ->
+                let delta = ticks - prevTicks
+                if delta >= 0L && delta <= 255L then
+                    statuses.Add(StatusSmallDelta)
+                    deltaBytes.Add(byte delta)
+                    prevTicks <- ticks
+                elif delta >= -32768L && delta <= 32767L then
+                    statuses.Add(StatusLargeDelta)
+                    let d16 = int16 delta
+                    deltaBytes.Add(byte (int d16 >>> 8))
+                    deltaBytes.Add(byte d16)
+                    prevTicks <- ticks
+                else
+                    // Clamp extreme delta to 16-bit signed range and advance prevTicks accordingly
+                    let clamped = max -32768L (min 32767L delta)
+                    statuses.Add(StatusLargeDelta)
+                    let d16 = int16 clamped
+                    deltaBytes.Add(byte (int d16 >>> 8))
+                    deltaBytes.Add(byte d16)
+                    prevTicks <- prevTicks + clamped
+            | false, _ ->
+                statuses.Add(StatusNotReceived)
+
+        let chunks = ResizeArray<uint16>()
+        let mutable idx = 0
+        while idx < statuses.Count do
+            let sym = statuses.[idx]
+            let mutable run = 1
+            while idx + run < statuses.Count && statuses.[idx + run] = sym && run < 0x1FFF do
+                run <- run + 1
+            if run >= 7 || idx + run = statuses.Count && run >= 2 && sym = StatusNotReceived then
+                chunks.Add(uint16 ((sym <<< 13) ||| (run &&& 0x1FFF)))
+                idx <- idx + run
+            else
+                // 2-bit status vector chunk: [1][1][s0..s6]
+                let mutable chunk = 0xC000
+                for j in 0 .. 6 do
+                    let s = if idx + j < statuses.Count then statuses.[idx + j] else 0
+                    chunk <- chunk ||| (s <<< (12 - j * 2))
+                chunks.Add(uint16 chunk)
+                idx <- idx + min 7 (statuses.Count - idx)
+
+        let sVal = senderSsrc.Value
+        let mVal = mediaSsrc.Value
+        buffer.[0] <- byte (sVal >>> 24)
+        buffer.[1] <- byte (sVal >>> 16)
+        buffer.[2] <- byte (sVal >>> 8)
+        buffer.[3] <- byte sVal
+        buffer.[4] <- byte (mVal >>> 24)
+        buffer.[5] <- byte (mVal >>> 16)
+        buffer.[6] <- byte (mVal >>> 8)
+        buffer.[7] <- byte mVal
+        buffer.[8] <- byte (fb.BaseSeq >>> 8)
+        buffer.[9] <- byte fb.BaseSeq
+        buffer.[10] <- byte (statusCount >>> 8)
+        buffer.[11] <- byte statusCount
+
+        let refUnits = int (fb.ReferenceTicks / refUnitTicks)
+        buffer.[12] <- byte (refUnits >>> 16)
+        buffer.[13] <- byte (refUnits >>> 8)
+        buffer.[14] <- byte refUnits
+        buffer.[15] <- fb.FeedbackPacketCount
+
+        let mutable off = 16
+        for c in chunks do
+            buffer.[off] <- byte (c >>> 8)
+            buffer.[off + 1] <- byte c
+            off <- off + 2
+        for b in deltaBytes do
+            buffer.[off] <- b
+            off <- off + 1
+        off
+
+    /// Serialize a complete RTCP TWCC feedback packet (PT=205, FMT=15), padded
+    /// to a 32-bit word boundary per RFC 3550.
+    let serialize (senderSsrc: Ssrc) (mediaSsrc: Ssrc) (fb: TwccFeedback) (buffer: Span<byte>) : int =
+        let fciLen = serializeFci senderSsrc mediaSsrc fb (buffer.Slice(4))
+        let unpadded = 4 + fciLen
+        let padLen = (4 - (unpadded % 4)) % 4
+        let totalLen = unpadded + padLen
+        if padLen > 0 then
+            for i in unpadded .. totalLen - 2 do
+                buffer.[i] <- 0uy
+            buffer.[totalLen - 1] <- byte padLen
+            buffer.[0] <- 0xAFuy // V=2, P=1, FMT=15
+        else
+            buffer.[0] <- 0x8Fuy // V=2, P=0, FMT=15
+        buffer.[1] <- 205uy // TransportFeedback
+        let wordsMinusOne = (totalLen / 4) - 1
+        buffer.[2] <- byte (wordsMinusOne >>> 8)
+        buffer.[3] <- byte wordsMinusOne
+        totalLen

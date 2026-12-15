@@ -15,7 +15,12 @@
     <Compile Include="Rtp/RtpParser.fs" />
     <Compile Include="Rtp/Vp8Depacketizer.fs" />
     <Compile Include="Rtp/H264Depacketizer.fs" />
+    <Compile Include="Rtp/H264Packetizer.fs" />
+    <Compile Include="Rtp/Vp8Packetizer.fs" />
+    <Compile Include="Rtp/OpusPacketizer.fs" />
     <Compile Include="Rtp/RtcpParser.fs" />
+    <Compile Include="Rtp/JitterBuffer.fs" />
+    <Compile Include="Rtp/RtcpFeedbackEngine.fs" />
     <Compile Include="Stun/StunMessage.fs" />
     <Compile Include="Stun/StunBinding.fs" />
     <Compile Include="Turn/TurnMessage.fs" />
@@ -30,6 +35,7 @@
     <Compile Include="Sdp/SdpCodec.fs" />
     <Compile Include="Sdp/JsepSession.fs" />
     <Compile Include="Congestion/GccEstimator.fs" />
+    <Compile Include="Rtp/MediaPacer.fs" />
     <Compile Include="Transport/UdpTransport.fs" />
     <Compile Include="Transport/TransportMux.fs" />
     <Compile Include="Peer/WebRtcPeer.fs" />

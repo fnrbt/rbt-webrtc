@@ -72,6 +72,16 @@ type PliPacket = {
     MediaSsrc: Ssrc
 }
 
+type FirItem = {
+    Ssrc: Ssrc
+    SeqNr: byte
+}
+
+type FirPacket = {
+    SenderSsrc: Ssrc
+    Items: FirItem list
+}
+
 type RembPacket = {
     SenderSsrc: Ssrc
     Bitrate: uint64
@@ -83,6 +93,7 @@ type RtcpPacket =
     | RR of ReceiverReportPacket
     | Nack of NackPacket
     | Pli of PliPacket
+    | Fir of FirPacket
     | Remb of RembPacket
     | Twcc of TwccFeedback
     | Unknown of byte array
@@ -119,9 +130,11 @@ module RtcpPacket =
             Ssrc = Ssrc.FromBytes(data.Slice(0, 4))
             FractionLost = data.[4]
             CumulativeLost =
-                (int data.[5] <<< 16) |||
-                (int data.[6] <<< 8) |||
-                int data.[7]
+                let raw =
+                    (int data.[5] <<< 16) |||
+                    (int data.[6] <<< 8) |||
+                    int data.[7]
+                if raw &&& 0x800000 <> 0 then raw - 0x1000000 else raw
             ExtHighestSeq =
                 (uint32 data.[8] <<< 24) |||
                 (uint32 data.[9] <<< 16) |||
@@ -226,6 +239,18 @@ module RtcpPacket =
                 MediaSsrc = Ssrc.FromBytes(data.Slice(4, 4))
             }
 
+    let parseFir (data: ReadOnlySpan<byte>) : Result<FirPacket, WebRtcError> =
+        if data.Length < 16 then
+            Error (InvalidPacket "FIR packet too short")
+        else
+            let senderSsrc = Ssrc.FromBytes(data.Slice(0, 4))
+            let itemCount = (data.Length - 8) / 8
+            let mutable items : FirItem list = []
+            for i in itemCount - 1 .. -1 .. 0 do
+                let offset = 8 + i * 8
+                items <- { Ssrc = Ssrc.FromBytes(data.Slice(offset, 4)); SeqNr = data.[offset + 4] } :: items
+            Ok { SenderSsrc = senderSsrc; Items = items }
+
     let parseRemb (data: ReadOnlySpan<byte>) : Result<RembPacket, WebRtcError> =
         // `data` is the FCI (payload after the 4-byte RTCP header):
         // senderSSRC(4), mediaSSRC(4, unused/0), "REMB"(4), numSSRC(1),
@@ -263,7 +288,14 @@ module RtcpPacket =
                     if offset + packetLen > data.Length then
                         Error (InvalidPacket "RTCP packet length exceeds buffer")
                     else
-                        let payload = span.Slice(4, packetLen - 4)
+                        let payloadLen =
+                            if header.Padding && packetLen > 4 then
+                                let padLen = int span.[packetLen - 1]
+                                if padLen > 0 && padLen <= packetLen - 4 then packetLen - 4 - padLen
+                                else packetLen - 4
+                            else
+                                packetLen - 4
+                        let payload = span.Slice(4, payloadLen)
                         let packet =
                             match header.PacketType with
                             | RtcpPacketType.SenderReport ->
@@ -278,6 +310,8 @@ module RtcpPacket =
                                 | Error _ -> Ok (Unknown (span.Slice(0, packetLen).ToArray()))
                             | RtcpPacketType.PayloadFeedback when header.ReceptionReportCount = 1uy ->
                                 parsePli payload |> Result.map Pli
+                            | RtcpPacketType.PayloadFeedback when header.ReceptionReportCount = 4uy ->
+                                parseFir payload |> Result.map Fir
                             | RtcpPacketType.PayloadFeedback when header.ReceptionReportCount = 15uy ->
                                 parseRemb payload |> Result.map Remb
                             | _ ->
@@ -289,13 +323,28 @@ module RtcpPacket =
 
         parsePackets 0 []
 
-    /// Serialize a Sender Report (PT=200, RFC 3550 §6.4.1). Used by media
-    /// senders to map each stream's RTP clock to NTP wall-clock so a receiver
-    /// can lip-sync audio and video. Returns the byte length written.
+    /// Serialize a 24-byte RFC 3550 reception report block.
+    let serializeReceptionReport (rr: ReceptionReport) (buffer: Span<byte>) : int =
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buffer.Slice(0), rr.Ssrc.Value)
+        buffer.[4] <- rr.FractionLost
+        let clampedLost = max -8388608 (min 8388607 rr.CumulativeLost)
+        let lost24 = clampedLost &&& 0xFFFFFF
+        buffer.[5] <- byte (lost24 >>> 16)
+        buffer.[6] <- byte (lost24 >>> 8)
+        buffer.[7] <- byte lost24
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buffer.Slice(8), rr.ExtHighestSeq)
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buffer.Slice(12), rr.Jitter)
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buffer.Slice(16), rr.LastSr)
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buffer.Slice(20), rr.DelaySinceLastSr)
+        24
+
+    /// Serialize a Sender Report (PT=200, RFC 3550 §6.4.1), including any
+    /// reception reports (up to 31). Returns the byte length written.
     let serializeSenderReport (sr: SenderReportPacket) (buffer: Span<byte>) : int =
-        // Reception reports omitted (rc=0): senders only need the sender info.
-        let lengthField = 6                                 // 7 words (header+info) - 1
-        buffer.[0] <- 2uy <<< 6                             // V=2, P=0, RC=0
+        let reports = sr.ReceptionReports |> List.truncate 31
+        let rc = reports.Length
+        let lengthField = 6 + 6 * rc                        // words - 1
+        buffer.[0] <- (2uy <<< 6) ||| byte rc               // V=2, P=0, RC
         buffer.[1] <- byte RtcpPacketType.SenderReport      // 200
         buffer.[2] <- byte (lengthField >>> 8)
         buffer.[3] <- byte lengthField
@@ -306,7 +355,49 @@ module RtcpPacket =
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buffer.Slice(16), si.RtpTimestamp)
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buffer.Slice(20), si.SenderPacketCount)
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buffer.Slice(24), si.SenderOctetCount)
-        28
+        let mutable offset = 28
+        for r in reports do
+            offset <- offset + serializeReceptionReport r (buffer.Slice(offset))
+        offset
+
+    /// Serialize a Receiver Report (PT=201, RFC 3550 §6.4.2). Returns the byte length written.
+    let serializeReceiverReport (rr: ReceiverReportPacket) (buffer: Span<byte>) : int =
+        let reports = rr.ReceptionReports |> List.truncate 31
+        let rc = reports.Length
+        let lengthField = 1 + 6 * rc
+        buffer.[0] <- (2uy <<< 6) ||| byte rc
+        buffer.[1] <- byte RtcpPacketType.ReceiverReport
+        buffer.[2] <- byte (lengthField >>> 8)
+        buffer.[3] <- byte lengthField
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buffer.Slice(4), rr.Ssrc.Value)
+        let mutable offset = 8
+        for r in reports do
+            offset <- offset + serializeReceptionReport r (buffer.Slice(offset))
+        offset
+
+    /// Serialize a Full Intra Request (FIR, PT=206, FMT=4, RFC 5104 §4.3.1).
+    let serializeFir (fir: FirPacket) (buffer: Span<byte>) : int =
+        let itemCount = fir.Items.Length
+        let lengthField = 2 + 2 * itemCount
+        buffer.[0] <- 0x84uy // V=2, P=0, FMT=4
+        buffer.[1] <- byte RtcpPacketType.PayloadFeedback
+        buffer.[2] <- byte (lengthField >>> 8)
+        buffer.[3] <- byte lengthField
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buffer.Slice(4), fir.SenderSsrc.Value)
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buffer.Slice(8), 0u)
+        let mutable offset = 12
+        for item in fir.Items do
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buffer.Slice(offset), item.Ssrc.Value)
+            buffer.[offset + 4] <- item.SeqNr
+            buffer.[offset + 5] <- 0uy
+            buffer.[offset + 6] <- 0uy
+            buffer.[offset + 7] <- 0uy
+            offset <- offset + 8
+        offset
+
+    /// Serialize an RTCP TWCC feedback packet (PT=205, FMT=15).
+    let serializeTwcc (senderSsrc: Ssrc) (mediaSsrc: Ssrc) (fb: TwccFeedback) (buffer: Span<byte>) : int =
+        Twcc.serialize senderSsrc mediaSsrc fb buffer
 
     let serializePli (pli: PliPacket) (buffer: Span<byte>) : int =
         buffer.[0] <- 0x81uy

@@ -174,13 +174,19 @@ module SrtcpPacket =
             match packet with
             | SR sr ->
                 rtcpLen <- rtcpLen + RtcpPacket.serializeSenderReport sr (span.Slice(rtcpLen))
+            | RR rr ->
+                rtcpLen <- rtcpLen + RtcpPacket.serializeReceiverReport rr (span.Slice(rtcpLen))
             | Pli pli ->
                 rtcpLen <- rtcpLen + RtcpPacket.serializePli pli (span.Slice(rtcpLen))
+            | Fir fir ->
+                rtcpLen <- rtcpLen + RtcpPacket.serializeFir fir (span.Slice(rtcpLen))
             | Nack nack ->
                 rtcpLen <- rtcpLen + RtcpPacket.serializeNack nack (span.Slice(rtcpLen))
             | Remb remb ->
                 rtcpLen <- rtcpLen + RtcpPacket.serializeRemb remb (span.Slice(rtcpLen))
-            | _ -> ()
+            | Twcc fb ->
+                rtcpLen <- rtcpLen + RtcpPacket.serializeTwcc (Ssrc.Create 0u) (Ssrc.Create 0u) fb (span.Slice(rtcpLen))
+            | RtcpPacket.Unknown _ -> ()
 
         if rtcpLen = 0 then
             0
