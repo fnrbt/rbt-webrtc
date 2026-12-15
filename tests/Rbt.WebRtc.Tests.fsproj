@@ -15,6 +15,7 @@
     <Compile Include="SctpFullTests.fs" />
     <Compile Include="RtpPacketizerTests.fs" />
     <Compile Include="JitterAndRtcpTests.fs" />
+    <Compile Include="BidirectionalPeerTests.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />

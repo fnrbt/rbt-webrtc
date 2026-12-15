@@ -39,6 +39,7 @@
     <Compile Include="Transport/UdpTransport.fs" />
     <Compile Include="Transport/TransportMux.fs" />
     <Compile Include="Peer/WebRtcPeer.fs" />
+    <Compile Include="Peer/BidirectionalPeer.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Rbt.Tls" Version="0.2.0" />
