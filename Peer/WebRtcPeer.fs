@@ -251,7 +251,10 @@ type WebRtcPeer(peerId: string, transport: UdpTransport, certificate: DtlsCertif
                 match dtls with
                 | Some session -> Some session
                 | None when state = New || state = Connecting ->
-                    let session = DtlsSession.create certificate
+                    let session =
+                        match remoteFingerprint with
+                        | Some fp -> DtlsSession.createWithFingerprints certificate [ $"{fp.Algorithm} {fp.Value}" ]
+                        | None -> DtlsSession.create certificate
                     dtls <- Some session
                     let sendPacket (pkt: byte array) =
                         match remoteEndpoint with

@@ -9,6 +9,8 @@
     <Compile Include="RembRoundtripTests.fs" />
     <Compile Include="SrtcpRoundtripTests.fs" />
     <Compile Include="TwccRoundtripTests.fs" />
+    <Compile Include="DtlsRbtTlsTests.fs" />
+    <Compile Include="IceFullTests.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />

@@ -5,257 +5,297 @@ open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Threading
 open System.Threading.Tasks
-open Org.BouncyCastle.Tls
-open Org.BouncyCastle.Tls.Crypto
-open Org.BouncyCastle.Tls.Crypto.Impl.BC
-open Org.BouncyCastle.Security
-open Org.BouncyCastle.Crypto.Parameters
-open Rbt.WebRtc
-open Rbt.WebRtc.Rtp
+open Fsssl
+open Fsssl.Constants
+open Fsssl.Dtls
 
-/// BouncyCastle-backed implementation of the IDtlsTransport seam.
-type internal BcDtlsTransport(inner: Org.BouncyCastle.Tls.DtlsTransport) =
-    interface IDtlsTransport with
-        member _.Send data = inner.Send(ReadOnlySpan data)
-        member _.Receive(buf, offset, length, waitMillis) = inner.Receive(buf, offset, length, waitMillis)
-        member _.Close() = inner.Close()
-
-/// SRTP Protection Profiles (RFC 5764)
+/// SRTP Protection Profiles (RFC 5764 / RFC 7714)
 module SrtpProfiles =
-    let SRTP_AES128_CM_HMAC_SHA1_80 = 0x0001
-    let SRTP_AES128_CM_HMAC_SHA1_32 = 0x0002
+    let SRTP_AES128_CM_HMAC_SHA1_80 = Dtls12.SrtpProfile.AES128_CM_HMAC_SHA1_80
+    let SRTP_AES128_CM_HMAC_SHA1_32 = Dtls12.SrtpProfile.AES128_CM_HMAC_SHA1_32
+    let SRTP_AEAD_AES_128_GCM = Dtls12.SrtpProfile.AEAD_AES_128_GCM
+    let SRTP_AEAD_AES_256_GCM = Dtls12.SrtpProfile.AEAD_AES_256_GCM
 
-/// TLS server implementation for WebRTC DTLS-SRTP
-type WebRtcTlsServer(certificate: DtlsCertificate) =
-    inherit DefaultTlsServer(BcTlsCrypto(SecureRandom()))
+/// Thread-safe driver around a sans-IO `DtlsConnection` implementing `IDtlsTransport`
+/// with a retransmit timer driving `DtlsConnection.HandleTimeout` / `NextTimeout`.
+type DtlsConnectionDriver internal
+    (
+        role: DtlsRole,
+        certificate: DtlsCertificate,
+        remoteFingerprints: string list,
+        sendPacket: byte array -> unit,
+        onStateChange: DtlsState -> unit,
+        onKeys: DtlsKeys -> unit
+    ) as this =
 
-    let mutable srtpMki: byte array = Array.empty
-    let mutable selectedProfile = SrtpProfiles.SRTP_AES128_CM_HMAC_SHA1_80
-    let mutable exportedKeyingMaterial: byte array option = None
+    let gate = obj()
+    let appDataQueue = new BlockingCollection<byte array>(256)
+    let handshakeTcs = TaskCompletionSource<Result<DtlsKeys, Rbt.WebRtc.WebRtcError>>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let mutable closed = false
+    let mutable disposed = false
 
-    member private this.BcCrypto = this.Crypto :?> BcTlsCrypto
+    let verifyPeer = DtlsCertificate.verifyPeerCertificate remoteFingerprints
+    let config = Dtls12.defaultConfig certificate.Credential verifyPeer
+    let conn =
+        match role with
+        | DtlsRole.Client -> Dtls12.DtlsConnection.CreateClient(BclCrypto.provider, config)
+        | DtlsRole.Server -> Dtls12.DtlsConnection.CreateServer(BclCrypto.provider, config)
 
-    member private this.ServerContext: TlsServerContext =
-        // Access protected field via reflection
-        let field = typeof<AbstractTlsServer>.GetField("m_context",
-            Reflection.BindingFlags.NonPublic ||| Reflection.BindingFlags.Instance)
-        field.GetValue(this) :?> TlsServerContext
+    let sendDatagrams (datagrams: byte array list) =
+        for d in datagrams do
+            try sendPacket d with _ -> ()
 
-    override _.GetSupportedVersions() =
-        ProtocolVersion.DTLSv12.Only()
+    let mutable timer : Timer = null
 
-    override _.GetCipherSuites() =
-        [|
-            CipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-            CipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
-            CipherSuite.TLS_RSA_WITH_AES_128_GCM_SHA256
-            CipherSuite.TLS_RSA_WITH_AES_256_GCM_SHA384
-        |]
+    let scheduleTimerLocked () =
+        if not closed && not disposed && not (isNull timer) then
+            match conn.NextTimeout with
+            | Some deadline ->
+                let delay = max 1L (deadline - Environment.TickCount64)
+                let clamped = int (min delay (int64 Int32.MaxValue))
+                try timer.Change(clamped, Timeout.Infinite) |> ignore with _ -> ()
+            | None ->
+                try timer.Change(Timeout.Infinite, Timeout.Infinite) |> ignore with _ -> ()
 
-    override this.GetCredentials() =
-        // Parse our certificate
-        let bcCert = Org.BouncyCastle.X509.X509CertificateParser().ReadCertificate(certificate.CertificateChain)
-        let tlsCert = BcTlsCertificate(this.BcCrypto, bcCert.GetEncoded())
-        let certChain = Certificate([| tlsCert |])
+    let failHandshakeLocked reason err =
+        onStateChange (DtlsState.Failed reason)
+        handshakeTcs.TrySetResult(Error err) |> ignore
 
-        // Create RSA credentials
-        let privateKey = certificate.PrivateKey :?> RsaKeyParameters
-        BcDefaultTlsCredentialedSigner(
-            TlsCryptoParameters(this.ServerContext),
-            this.BcCrypto,
-            privateKey,
-            certChain,
-            SignatureAndHashAlgorithm(HashAlgorithm.sha256, SignatureAlgorithm.rsa)
-        )
+    let processOutputLocked (output: Dtls12.DtlsOutput) : byte array list =
+        for ev in output.Events do
+            match ev with
+            | Dtls12.HandshakeComplete ->
+                match conn.SrtpKeys with
+                | Some skm ->
+                    let keys = DtlsKeys.ofSrtpKeyingMaterial skm
+                    onKeys keys
+                    onStateChange DtlsState.Connected
+                    handshakeTcs.TrySetResult(Ok keys) |> ignore
+                | None ->
+                    let msg = "DTLS handshake completed without negotiated SRTP profile"
+                    failHandshakeLocked msg (Rbt.WebRtc.CryptoError msg)
+            | Dtls12.ApplicationData data ->
+                if not appDataQueue.IsAddingCompleted then
+                    appDataQueue.TryAdd(data) |> ignore
+            | Dtls12.LocalFatalAlert desc ->
+                let msg =
+                    if desc = Alert.badCertificate then
+                        "DTLS peer certificate fingerprint verification failed (bad_certificate)"
+                    else
+                        $"DTLS local fatal alert: {desc}"
+                failHandshakeLocked msg (Rbt.WebRtc.CryptoError msg)
+            | Dtls12.PeerAlert (level, desc) ->
+                if level = AlertLevel.fatal then
+                    let msg = $"DTLS peer fatal alert: {desc}"
+                    failHandshakeLocked msg (Rbt.WebRtc.CryptoError msg)
+            | Dtls12.HandshakeTimedOut ->
+                failHandshakeLocked "DTLS handshake timed out" (Rbt.WebRtc.CryptoError "DTLS handshake timeout")
+            | Dtls12.PeerClosed ->
+                closed <- true
+                onStateChange DtlsState.Closed
+                appDataQueue.CompleteAdding()
+                handshakeTcs.TrySetResult(Error (Rbt.WebRtc.CryptoError "DTLS peer closed connection")) |> ignore
 
-    override _.GetCertificateRequest() = null
+        scheduleTimerLocked ()
+        output.Datagrams
 
-    override this.NotifyHandshakeComplete() =
-        base.NotifyHandshakeComplete()
-        // Export SRTP keying material from within this callback as required by BouncyCastle
-        // For SRTP_AES128_CM_HMAC_SHA1_80: 16 byte key + 14 byte salt per direction = 60 bytes
-        try
-            let keyMaterialLength = (16 + 14) * 2
-            let keyMaterial = this.ServerContext.ExportKeyingMaterial("EXTRACTOR-dtls_srtp", null, keyMaterialLength)
-            exportedKeyingMaterial <- Some keyMaterial
-        with _ -> ()
+    do
+        timer <- new Timer(TimerCallback(fun _ -> this.OnTimeout()), null, Timeout.Infinite, Timeout.Infinite)
 
-    override this.GetServerExtensions() =
-        let extensions =
-            let baseExt = base.GetServerExtensions()
-            if baseExt = null then Dictionary<int, byte array>() :> IDictionary<int, byte array>
-            else baseExt
+    member _.HandshakeTask = handshakeTcs.Task
 
-        // Add use_srtp extension (type 14) in server response
-        // Format: 2 bytes for single profile + 1 byte MKI length (0)
-        let srtpResponse = [|
-            0uy; 2uy;  // 2 bytes for profile list length
-            byte (selectedProfile >>> 8); byte (selectedProfile &&& 0xFF)  // Selected profile
-            0uy  // MKI length = 0
-        |]
-        extensions.[14] <- srtpResponse
-        extensions
+    member _.Start() =
+        let datagrams =
+            lock gate (fun () ->
+                if closed || disposed then []
+                else
+                    onStateChange DtlsState.Handshaking
+                    conn.Start() |> processOutputLocked)
+        sendDatagrams datagrams
 
-    override this.ProcessClientExtensions(clientExtensions) =
-        base.ProcessClientExtensions(clientExtensions)
+    member _.ReceiveDatagram(data: byte array) =
+        let datagrams =
+            lock gate (fun () ->
+                if closed || disposed || conn.IsClosed then []
+                else conn.Receive(data) |> processOutputLocked)
+        sendDatagrams datagrams
 
-        // Process use_srtp extension from client (type 14)
-        if clientExtensions <> null && clientExtensions.ContainsKey(14) then
-            let srtpData = clientExtensions.[14]
-            if srtpData <> null && srtpData.Length >= 3 then
-                let listLen = (int srtpData.[0] <<< 8) ||| int srtpData.[1]
-                if listLen >= 2 && srtpData.Length >= 2 + listLen then
-                    // Parse offered profiles
-                    let profileCount = listLen / 2
-                    let mutable found = false
-                    for i in 0 .. profileCount - 1 do
-                        if not found then
-                            let offset = 2 + i * 2
-                            let profile = (int srtpData.[offset] <<< 8) ||| int srtpData.[offset + 1]
-                            // Accept AES128_CM_HMAC_SHA1_80 (most common)
-                            if profile = SrtpProfiles.SRTP_AES128_CM_HMAC_SHA1_80 then
-                                selectedProfile <- profile
-                                found <- true
-                            elif profile = SrtpProfiles.SRTP_AES128_CM_HMAC_SHA1_32 && not found then
-                                selectedProfile <- profile
-                                found <- true
+    member private _.OnTimeout() =
+        let datagrams =
+            lock gate (fun () ->
+                if closed || disposed || conn.IsClosed then []
+                else conn.HandleTimeout() |> processOutputLocked)
+        sendDatagrams datagrams
 
-                    // Parse MKI if present
-                    let mkiOffset = 2 + listLen
-                    if mkiOffset < srtpData.Length then
-                        let mkiLen = int srtpData.[mkiOffset]
-                        if mkiLen > 0 && mkiOffset + 1 + mkiLen <= srtpData.Length then
-                            srtpMki <- Array.sub srtpData (mkiOffset + 1) mkiLen
+    member _.Close() =
+        let datagrams =
+            lock gate (fun () ->
+                if closed then []
+                else
+                    closed <- true
+                    onStateChange DtlsState.Closed
+                    appDataQueue.CompleteAdding()
+                    if not (isNull timer) then
+                        try timer.Change(Timeout.Infinite, Timeout.Infinite) |> ignore with _ -> ()
+                    handshakeTcs.TrySetResult(Error (Rbt.WebRtc.CryptoError "DTLS session closed")) |> ignore
+                    if conn.IsClosed then [] else conn.Close())
+        sendDatagrams datagrams
 
-    member _.GetExportedKeyingMaterial() = exportedKeyingMaterial
+    interface IDtlsTransport with
+        member _.Send(data: byte array) =
+            let datagram =
+                lock gate (fun () ->
+                    if closed || not conn.IsConnected then
+                        invalidOp "DTLS transport is not connected"
+                    conn.Send(data))
+            sendDatagrams [ datagram ]
 
-    member _.SelectedSrtpProfile = selectedProfile
-    member _.SrtpMki = srtpMki
-
-/// Datagram transport adapter for BouncyCastle DTLS
-type QueuedDatagramTransport(sendPacket: byte array -> unit, receiveQueue: BlockingCollection<byte array>) =
-
-    interface DatagramTransport with
-        member _.GetReceiveLimit() = 1500
-        member _.GetSendLimit() = 1500
-
-        // Legacy array-based receive (still required by interface)
-        member _.Receive(buf, off, len, waitMillis) =
-            let mutable data: byte array = null
-            if receiveQueue.TryTake(&data, waitMillis) then
-                let copyLen = min len data.Length
-                Buffer.BlockCopy(data, 0, buf, off, copyLen)
+        member _.Receive(buf: byte array, offset: int, length: int, waitMillis: int) =
+            let mutable item : byte array = null
+            if appDataQueue.TryTake(&item, waitMillis) then
+                let copyLen = min length item.Length
+                Buffer.BlockCopy(item, 0, buf, offset, copyLen)
                 copyLen
             else
                 -1
 
-        // Span-based receive (new in BC 2.x)
-        member _.Receive(buffer: Span<byte>, waitMillis: int) =
-            let mutable data: byte array = null
-            if receiveQueue.TryTake(&data, waitMillis) then
-                let copyLen = min buffer.Length data.Length
-                data.AsSpan(0, copyLen).CopyTo(buffer)
-                copyLen
-            else
-                -1
+        member this.Close() =
+            this.Close()
 
-        // Legacy array-based send
-        member _.Send(buf, off, len) =
-            let data = Array.zeroCreate len
-            Buffer.BlockCopy(buf, off, data, 0, len)
-            sendPacket data
-
-        // Span-based send (new in BC 2.x)
-        member _.Send(buffer: ReadOnlySpan<byte>) =
-            let data = buffer.ToArray()
-            sendPacket data
-
-        member _.Close() = ()
+    interface IDisposable with
+        member this.Dispose() =
+            if not disposed then
+                this.Close()
+                lock gate (fun () ->
+                    if not disposed then
+                        disposed <- true
+                        if not (isNull timer) then timer.Dispose()
+                        appDataQueue.Dispose())
 
 type DtlsSession = {
-    mutable Server: WebRtcTlsServer option
-    mutable DtlsTransport: IDtlsTransport option
-    ReceiveQueue: BlockingCollection<byte array>
     Certificate: DtlsCertificate
+    RemoteFingerprints: ResizeArray<string>
+    EarlyPackets: Queue<byte array>
+    Lock: obj
+    mutable Role: DtlsRole
+    mutable Driver: DtlsConnectionDriver option
+    mutable DtlsTransport: IDtlsTransport option
     mutable State: DtlsState
     mutable Keys: DtlsKeys option
 }
 
 module DtlsSession =
-    let create certificate =
+    let createWithFingerprints (certificate: DtlsCertificate) (remoteFingerprints: string list) : DtlsSession =
         {
-            Server = None
-            DtlsTransport = None
-            ReceiveQueue = new BlockingCollection<byte array>(100)
             Certificate = certificate
+            RemoteFingerprints = ResizeArray(remoteFingerprints)
+            EarlyPackets = Queue<byte array>()
+            Lock = obj()
+            Role = DtlsRole.Server
+            Driver = None
+            DtlsTransport = None
             State = DtlsState.Initial
             Keys = None
+        }
+
+    let create (certificate: DtlsCertificate) : DtlsSession =
+        createWithFingerprints certificate []
+
+    let setRemoteFingerprint (fingerprint: string) (session: DtlsSession) =
+        lock session.Lock (fun () ->
+            if not (String.IsNullOrWhiteSpace fingerprint) && not (session.RemoteFingerprints.Contains fingerprint) then
+                session.RemoteFingerprints.Add fingerprint)
+
+    let setRemoteFingerprints (fingerprints: string list) (session: DtlsSession) =
+        lock session.Lock (fun () ->
+            session.RemoteFingerprints.Clear()
+            for fp in fingerprints do
+                if not (String.IsNullOrWhiteSpace fp) then
+                    session.RemoteFingerprints.Add fp)
+
+    let startHandshake
+        (role: DtlsRole)
+        (session: DtlsSession)
+        (sendPacket: byte array -> unit)
+        (ct: CancellationToken)
+        : Task<Result<DtlsKeys, Rbt.WebRtc.WebRtcError>> =
+
+        let driver, queued =
+            lock session.Lock (fun () ->
+                session.Role <- role
+                let fps = List.ofSeq session.RemoteFingerprints
+                let drv =
+                    new DtlsConnectionDriver(
+                        role,
+                        session.Certificate,
+                        fps,
+                        sendPacket,
+                        (fun s -> session.State <- s),
+                        (fun k -> session.Keys <- Some k)
+                    )
+                session.Driver <- Some drv
+                session.DtlsTransport <- Some (drv :> IDtlsTransport)
+                let pending = [ while session.EarlyPackets.Count > 0 do yield session.EarlyPackets.Dequeue() ]
+                drv, pending)
+
+        let reg =
+            if ct.CanBeCanceled then
+                ct.Register(Action(fun () -> driver.Close())) |> Some
+            else None
+
+        driver.Start()
+        for pkt in queued do
+            driver.ReceiveDatagram(pkt)
+
+        task {
+            try
+                return! driver.HandshakeTask
+            finally
+                match reg with
+                | Some r -> r.Dispose()
+                | None -> ()
         }
 
     let startServerHandshake
         (session: DtlsSession)
         (sendPacket: byte array -> unit)
         (ct: CancellationToken)
-        : Task<Result<DtlsKeys, WebRtcError>> =
+        : Task<Result<DtlsKeys, Rbt.WebRtc.WebRtcError>> =
+        startHandshake DtlsRole.Server session sendPacket ct
 
-        Task.Run(fun () ->
-            try
-                session.State <- DtlsState.Handshaking
-
-                let server = WebRtcTlsServer(session.Certificate)
-                let protocol = DtlsServerProtocol()
-                let transport = QueuedDatagramTransport(sendPacket, session.ReceiveQueue)
-
-                session.Server <- Some server
-
-                // Perform DTLS handshake - this blocks until complete
-                let dtlsTransport = protocol.Accept(server, transport)
-                session.DtlsTransport <- Some (BcDtlsTransport(dtlsTransport) :> IDtlsTransport)
-
-                // Get SRTP keying material (already exported in NotifyHandshakeComplete callback)
-                let keyingMaterial =
-                    match server.GetExportedKeyingMaterial() with
-                    | Some km -> km
-                    | None -> failwith "Keying material not exported"
-
-                // Layout per RFC 5764 Section 4.2:
-                // client_write_SRTP_master_key | server_write_SRTP_master_key |
-                // client_write_SRTP_master_salt | server_write_SRTP_master_salt
-                let keys = {
-                    ClientWriteKey = Array.sub keyingMaterial 0 16
-                    ServerWriteKey = Array.sub keyingMaterial 16 16
-                    ClientWriteSalt = Array.sub keyingMaterial 32 14
-                    ServerWriteSalt = Array.sub keyingMaterial 46 14
-                }
-
-                session.State <- DtlsState.Connected
-                session.Keys <- Some keys
-                Ok keys
-
-            with
-            | :? TlsFatalAlert as ex ->
-                session.State <- DtlsState.Failed $"DTLS alert: {ex.AlertDescription}"
-                Error (CryptoError $"DTLS handshake failed: alert {ex.AlertDescription}")
-            | :? TlsTimeoutException ->
-                session.State <- DtlsState.Failed "Timeout"
-                Error (CryptoError "DTLS handshake timeout")
-            | ex ->
-                session.State <- DtlsState.Failed ex.Message
-                Error (CryptoError $"DTLS error: {ex.Message}")
-        , ct)
+    let startClientHandshake
+        (session: DtlsSession)
+        (sendPacket: byte array -> unit)
+        (ct: CancellationToken)
+        : Task<Result<DtlsKeys, Rbt.WebRtc.WebRtcError>> =
+        startHandshake DtlsRole.Client session sendPacket ct
 
     let handleIncomingPacket (session: DtlsSession) (data: byte array) =
-        match session.State with
-        | DtlsState.Handshaking | DtlsState.Initial | DtlsState.Connected ->
-            session.ReceiveQueue.TryAdd(data) |> ignore
-        | _ -> ()
+        let driverOpt =
+            lock session.Lock (fun () ->
+                match session.State with
+                | DtlsState.Closed | DtlsState.Failed _ -> None
+                | _ ->
+                    match session.Driver with
+                    | Some drv -> Some drv
+                    | None ->
+                        if session.EarlyPackets.Count < 128 then
+                            session.EarlyPackets.Enqueue(data)
+                        None)
+        match driverOpt with
+        | Some drv -> drv.ReceiveDatagram(data)
+        | None -> ()
 
     let getKeys (session: DtlsSession) = session.Keys
     let getState (session: DtlsSession) = session.State
+    let getTransport (session: DtlsSession) = session.DtlsTransport
 
     let close (session: DtlsSession) =
-        session.State <- DtlsState.Closed
-        session.ReceiveQueue.CompleteAdding()
-        match session.DtlsTransport with
-        | Some t -> t.Close()
+        let driverOpt =
+            lock session.Lock (fun () ->
+                session.State <- DtlsState.Closed
+                session.EarlyPackets.Clear()
+                session.Driver)
+        match driverOpt with
+        | Some drv -> (drv :> IDisposable).Dispose()
         | None -> ()

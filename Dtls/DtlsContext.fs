@@ -3,86 +3,60 @@ namespace Rbt.WebRtc.Dtls
 open System
 open System.Security.Cryptography
 open System.Security.Cryptography.X509Certificates
-open Org.BouncyCastle.Crypto
-open Org.BouncyCastle.Crypto.Generators
-open Org.BouncyCastle.Crypto.Operators
-open Org.BouncyCastle.Crypto.Parameters
-open Org.BouncyCastle.Math
-open Org.BouncyCastle.Pkcs
-open Org.BouncyCastle.Security
-open Org.BouncyCastle.X509
-open Org.BouncyCastle.Asn1.X509
-open Rbt.WebRtc
-open Rbt.WebRtc.Rtp
+open Fsssl
+open Fsssl.Dtls
+open Fsssl.Dtls.Dtls12
 
 type DtlsCertificate = {
     Certificate: X509Certificate2
-    PrivateKey: AsymmetricKeyParameter
+    Credential: DtlsCredential
     Fingerprint: string
-    CertificateChain: byte array  // DER-encoded certificate for BouncyCastle
+    CertificateChain: byte array // DER-encoded leaf certificate
 }
 
 module DtlsCertificate =
-    let generateSelfSigned () =
-        let random = SecureRandom()
-        let keyGenParams = KeyGenerationParameters(random, 2048)
-        let keyGen = RsaKeyPairGenerator()
-        keyGen.Init(keyGenParams)
-        let keyPair = keyGen.GenerateKeyPair()
-
-        let certGen = X509V3CertificateGenerator()
-        let serialNumber = BigInteger.ProbablePrime(120, random)
-        certGen.SetSerialNumber(serialNumber)
-
-        let cn = X509Name("CN=WebRTC SFU")
-        certGen.SetIssuerDN(cn)
-        certGen.SetSubjectDN(cn)
-
-        let notBefore = DateTime.UtcNow.AddDays(-1.0)
-        let notAfter = DateTime.UtcNow.AddYears(1)
-        certGen.SetNotBefore(notBefore)
-        certGen.SetNotAfter(notAfter)
-
-        certGen.SetPublicKey(keyPair.Public)
-
-        let signatureFactory = Asn1SignatureFactory("SHA256WITHRSA", keyPair.Private, random)
-        let bcCert = certGen.Generate(signatureFactory)
-
-        let store = Pkcs12StoreBuilder().Build()
-        let certEntry = X509CertificateEntry(bcCert)
-        let keyEntry = AsymmetricKeyEntry(keyPair.Private)
-        store.SetKeyEntry("webrtc", keyEntry, [| certEntry |])
-
-        use ms = new IO.MemoryStream()
-        store.Save(ms, [||], random)
-        let pfxBytes = ms.ToArray()
-
-        let x509Cert = new X509Certificate2(pfxBytes, "", X509KeyStorageFlags.Exportable)
-
-        let certDer = bcCert.GetEncoded()
-        use sha256 = SHA256.Create()
-        let hash = sha256.ComputeHash(certDer)
-        let fingerprint =
-            hash
-            |> Array.map (fun b -> b.ToString("X2"))
-            |> String.concat ":"
-            |> sprintf "sha-256 %s"
-
+    /// Generate a self-signed ECDSA P-256 certificate using .NET BCL.
+    let generateSelfSignedEcdsa () : DtlsCertificate =
+        let key = ECDsa.Create(ECCurve.NamedCurves.nistP256)
+        let req = CertificateRequest("CN=WebRTC", key, HashAlgorithmName.SHA256)
+        let cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1.0), DateTimeOffset.UtcNow.AddYears(1))
+        let der = cert.Export(X509ContentType.Cert)
+        let fingerprint = DtlsFingerprint.sha256 BclCrypto.provider der
+        let credential = BclCrypto.ecdsaCredential key [ der ]
         {
-            Certificate = x509Cert
-            PrivateKey = keyPair.Private
+            Certificate = cert
+            Credential = credential
             Fingerprint = fingerprint
-            CertificateChain = certDer
+            CertificateChain = der
         }
+
+    /// Generate a self-signed RSA 2048-bit certificate using .NET BCL.
+    let generateSelfSignedRsa () : DtlsCertificate =
+        let key = RSA.Create(2048)
+        let req = CertificateRequest("CN=WebRTC", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+        let cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1.0), DateTimeOffset.UtcNow.AddYears(1))
+        let der = cert.Export(X509ContentType.Cert)
+        let fingerprint = DtlsFingerprint.sha256 BclCrypto.provider der
+        let credential = BclCrypto.rsaCredential key [ der ]
+        {
+            Certificate = cert
+            Credential = credential
+            Fingerprint = fingerprint
+            CertificateChain = der
+        }
+
+    /// Generate the default self-signed WebRTC certificate (ECDSA P-256).
+    let generateSelfSigned () : DtlsCertificate =
+        generateSelfSignedEcdsa ()
 
     let getFingerprint (cert: DtlsCertificate) = cert.Fingerprint
 
     let verifyRemoteFingerprint (cert: DtlsCertificate) (remoteFingerprint: string) =
-        let normalized (s: string) =
-            s.ToUpperInvariant()
-                .Replace(" ", "")
-                .Replace("-", "")
-        normalized cert.Fingerprint = normalized remoteFingerprint
+        DtlsFingerprint.matches BclCrypto.provider remoteFingerprint cert.CertificateChain
+
+    let verifyPeerCertificate (expectedFingerprints: string list) (peerChain: byte[] list) : bool =
+        if List.isEmpty expectedFingerprints then true
+        else DtlsFingerprint.verifier BclCrypto.provider expectedFingerprints peerChain
 
 type DtlsState =
     | Initial
@@ -96,15 +70,24 @@ type DtlsRole =
     | Client
 
 type DtlsKeys = {
+    Profile: int
     ClientWriteKey: byte array
     ServerWriteKey: byte array
     ClientWriteSalt: byte array
     ServerWriteSalt: byte array
 }
 
+module DtlsKeys =
+    let ofSrtpKeyingMaterial (km: SrtpKeyingMaterial) : DtlsKeys =
+        {
+            Profile = km.Profile
+            ClientWriteKey = km.ClientWriteKey
+            ServerWriteKey = km.ServerWriteKey
+            ClientWriteSalt = km.ClientWriteSalt
+            ServerWriteSalt = km.ServerWriteSalt
+        }
+
 /// Post-handshake application-data channel (used for SCTP/DataChannels).
-/// This is the only DTLS transport type exposed outside the Dtls folder, so the
-/// BouncyCastle-backed implementation can be swapped without touching callers.
 type IDtlsTransport =
     abstract Send : data: byte array -> unit
     abstract Receive : buf: byte array * offset: int * length: int * waitMillis: int -> int

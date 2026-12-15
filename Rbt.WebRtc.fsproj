@@ -18,9 +18,9 @@
     <Compile Include="Rtp/RtcpParser.fs" />
     <Compile Include="Stun/StunMessage.fs" />
     <Compile Include="Stun/StunBinding.fs" />
-    <Compile Include="Ice/IceAgent.fs" />
     <Compile Include="Turn/TurnMessage.fs" />
     <Compile Include="Turn/TurnClient.fs" />
+    <Compile Include="Ice/IceAgent.fs" />
     <Compile Include="Dtls/DtlsContext.fs" />
     <Compile Include="Dtls/DtlsHandshake.fs" />
     <Compile Include="Dtls/DtlsClient.fs" />
@@ -34,6 +34,6 @@
     <Compile Include="Peer/WebRtcPeer.fs" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="BouncyCastle.Cryptography" Version="2.4.0" />
+    <PackageReference Include="Rbt.Tls" Version="0.2.0" />
   </ItemGroup>
 </Project>

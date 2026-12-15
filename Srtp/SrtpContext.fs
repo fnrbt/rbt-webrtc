@@ -93,8 +93,14 @@ module SrtpContext =
                 dtlsKeys.ClientWriteKey, dtlsKeys.ClientWriteSalt,
                 dtlsKeys.ServerWriteKey, dtlsKeys.ServerWriteSalt
 
+        let profile =
+            match dtlsKeys.Profile with
+            | 0x0002 -> AesCm128HmacSha1_32
+            | 0x0007 -> AeadAes128Gcm
+            | _ -> AesCm128HmacSha1_80
+
         {
-            Profile = AesCm128HmacSha1_80
+            Profile = profile
             SendKeys = SrtpKeyDerivation.deriveSessionKeys sendMasterKey sendMasterSalt
             ReceiveKeys = SrtpKeyDerivation.deriveSessionKeys recvMasterKey recvMasterSalt
             SendRtcpKeys = SrtpKeyDerivation.deriveSrtcpSessionKeys sendMasterKey sendMasterSalt

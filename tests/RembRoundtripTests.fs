@@ -13,6 +13,7 @@ let ``RembRoundtrip`` () =
     let rnd = Random(99)
     let bytes n = let a = Array.zeroCreate<byte> n in rnd.NextBytes a; a
     let keys : DtlsKeys = {
+        Profile = 0x0001
         ClientWriteKey = bytes 16; ServerWriteKey = bytes 16
         ClientWriteSalt = bytes 14; ServerWriteSalt = bytes 14 }
 

@@ -14,6 +14,7 @@ let ``SrtcpRoundtrip`` () =
     let bytes n = let a = Array.zeroCreate<byte> n in rnd.NextBytes a; a
 
     let keys : DtlsKeys = {
+        Profile = 0x0001
         ClientWriteKey = bytes 16
         ServerWriteKey = bytes 16
         ClientWriteSalt = bytes 14
