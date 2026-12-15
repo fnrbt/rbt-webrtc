@@ -11,6 +11,8 @@
     <Compile Include="TwccRoundtripTests.fs" />
     <Compile Include="DtlsRbtTlsTests.fs" />
     <Compile Include="IceFullTests.fs" />
+    <Compile Include="JsepSdpTests.fs" />
+    <Compile Include="SctpFullTests.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />

@@ -28,6 +28,7 @@
     <Compile Include="Srtp/SrtpPacket.fs" />
     <Compile Include="Sctp/SctpAssociation.fs" />
     <Compile Include="Sdp/SdpCodec.fs" />
+    <Compile Include="Sdp/JsepSession.fs" />
     <Compile Include="Congestion/GccEstimator.fs" />
     <Compile Include="Transport/UdpTransport.fs" />
     <Compile Include="Transport/TransportMux.fs" />
